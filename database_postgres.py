@@ -1,5 +1,8 @@
-"""PostgreSQL backend for the existing single-household Budget Buddy app."""
+"""PostgreSQL backend for the multi-user Budget Buddy app."""
 import os
+from contextvars import ContextVar
+from uuid import UUID
+from datetime import date
 from pathlib import Path
 from contextlib import contextmanager
 import psycopg
@@ -8,13 +11,19 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False, interpolate=False)
 
+current_user_id = ContextVar("budget_user_id", default=None)
+
 @contextmanager
 def connect(*, env=None):
+    user_id = current_user_id.get()
+    if user_id is None:
+        raise RuntimeError("Verified user context required")
+    user_id = str(UUID(str(user_id)))
     settings = os.environ if env is None else env
     kwargs = dict(
         host=settings["DB_HOST"], port=settings.get("DB_PORT", "5432"),
-        dbname=settings.get("DB_NAME", "postgres"), user=settings["DB_USER"],
-        password=settings["DB_PASSWORD"],
+        dbname=settings.get("DB_NAME", "postgres"), user=settings["DB_APP_USER"],
+        password=settings["DB_APP_PASSWORD"],
         sslmode=settings.get("DB_SSLMODE", "require"), connect_timeout=15,
         row_factory=dict_row,
     )
@@ -26,6 +35,13 @@ def connect(*, env=None):
         conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         conn.execute("SET LOCAL search_path TO budget_buddy, pg_catalog")
         conn.execute("SET LOCAL TIME ZONE 'UTC'")
+        role = conn.execute("SELECT current_user AS name, session_user AS login").fetchone()
+        if role["name"] != "budget_buddy_app" or role["login"] != "budget_buddy_app":
+            raise RuntimeError("Restricted application login required")
+        conn.execute("SELECT set_config('budget_buddy.user_id', %s, true)", (user_id,))
+        for table in ("income", "categories", "transactions"):
+            if not conn.execute("SELECT row_security_active(%s::regclass) AS active", ("budget_buddy." + table,)).fetchone()["active"]:
+                raise RuntimeError("Row security is not active")
         yield conn
 
 
@@ -46,7 +62,7 @@ def get_summary():
                 FROM categories c LEFT JOIN transactions t ON t.category_id = c.id
                 GROUP BY c.id
             )
-            SELECT COALESCE((SELECT amount FROM income WHERE id=1), 0) AS income,
+            SELECT COALESCE((SELECT COALESCE(SUM(amount),0)::bigint FROM income), 0) AS income,
                    COALESCE(SUM(allocated),0)::bigint AS total_allocated,
                    COALESCE(SUM(used) FILTER (WHERE group_name='Expense'),0)::bigint AS total_spent,
                    COALESCE(SUM(used) FILTER (WHERE group_name='Investment'),0)::bigint AS total_invested,
@@ -67,37 +83,14 @@ def get_income():
 
     with connect() as conn:
         row = conn.execute(
-            "SELECT amount FROM income WHERE id = 1"
+            "SELECT COALESCE(SUM(amount),0)::bigint AS amount FROM income"
         ).fetchone()
 
         return row["amount"] if row else None
 
 
 def set_income(amount):
-
-    if amount <= 0:
-        raise ValueError("Income must be positive.")
-
-    with connect() as conn:
-
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
-
-        allocated = conn.execute("""
-            SELECT COALESCE(SUM(allocated), 0)::bigint AS total
-            FROM categories
-        """).fetchone()["total"]
-
-        if amount < allocated:
-            raise ValueError(
-                "Income cannot be lower than allocated money."
-            )
-
-        conn.execute("""
-            INSERT INTO income (id, amount)
-            VALUES (1, %s)
-            ON CONFLICT(id)
-            DO UPDATE SET amount = excluded.amount
-        """, (amount,))
+    raise ValueError("Edit individual income entries instead of replacing total income.")
 
 
 # =====================================
@@ -118,7 +111,7 @@ def get_unallocated():
 
     with connect() as conn:
         return conn.execute("""
-            SELECT COALESCE((SELECT amount FROM income WHERE id = 1), 0)
+            SELECT COALESCE((SELECT COALESCE(SUM(amount),0)::bigint AS amount FROM income), 0)
               - COALESCE((SELECT SUM(allocated) FROM categories), 0)::bigint AS balance
         """).fetchone()["balance"]
 
@@ -139,10 +132,10 @@ def create_category(name, group_name, amount):
 
     with connect() as conn:
 
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('budget_buddy.user_id'), 721947))")
 
         income = conn.execute(
-            "SELECT amount FROM income WHERE id = 1"
+            "SELECT COALESCE(SUM(amount),0)::bigint AS amount FROM income"
         ).fetchone()
 
         allocated = conn.execute("""
@@ -209,7 +202,7 @@ def modify_allocation(category_id, change):
 
     with connect() as conn:
 
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('budget_buddy.user_id'), 721947))")
 
         category = conn.execute("""
             SELECT allocated
@@ -227,7 +220,7 @@ def modify_allocation(category_id, change):
         """, (category_id,)).fetchone()["total"]
 
         income = conn.execute(
-            "SELECT amount FROM income WHERE id = 1"
+            "SELECT COALESCE(SUM(amount),0)::bigint AS amount FROM income"
         ).fetchone()["amount"]
 
         allocated = conn.execute("""
@@ -265,7 +258,7 @@ def add_transaction(category_id, amount, description):
 
     with connect() as conn:
 
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('budget_buddy.user_id'), 721947))")
 
         category = conn.execute("""
             SELECT allocated
@@ -378,7 +371,7 @@ def edit_transaction(
 
     with connect() as conn:
 
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('budget_buddy.user_id'), 721947))")
 
         transaction = conn.execute("""
             SELECT *
@@ -436,7 +429,7 @@ def delete_transaction(transaction_id):
 
     with connect() as conn:
 
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('budget_buddy.user_id'), 721947))")
 
         transaction = conn.execute("""
             SELECT *
@@ -503,35 +496,61 @@ def search_transactions(keyword):
             ORDER BY t.id DESC
         """, (search, search)).fetchall()
         
-def add_income(amount):
+def _income_lock(conn):
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_setting('budget_buddy.user_id'), 721947))")
 
+
+def _validate_income(amount, source, received_on):
     if type(amount) is not int or amount <= 0:
         raise ValueError("Income must be positive integer paise.")
+    source = source.strip()
+    if not 1 <= len(source) <= 120:
+        raise ValueError("Income source must contain 1 to 120 characters.")
+    if received_on is not None and type(received_on) is not date:
+        raise ValueError("Invalid income date.")
+    return source
 
+
+def _check_income_total(conn, change):
+    total = conn.execute("SELECT COALESCE(SUM(amount),0)::bigint AS total FROM income").fetchone()["total"]
+    allocated = conn.execute("SELECT COALESCE(SUM(allocated),0)::bigint AS total FROM categories").fetchone()["total"]
+    if total + change < allocated:
+        raise ValueError("Income cannot be lower than allocated money.")
+
+
+def add_income(amount, source, received_on):
+    source = _validate_income(amount, source, received_on)
     with connect() as conn:
+        _income_lock(conn)
+        return conn.execute("INSERT INTO income (amount, source, received_on) VALUES (%s,%s,%s) RETURNING id, amount, source, received_on, created_at", (amount, source, received_on)).fetchone()
 
-        conn.execute("SELECT pg_advisory_xact_lock(721947, 1)")
 
-        conn.execute("""
-            INSERT INTO income (id, amount)
-            VALUES (1, %s)
+def get_income_entries():
+    with connect() as conn:
+        return conn.execute("SELECT id, amount, source, received_on, created_at FROM income ORDER BY received_on DESC NULLS LAST, id DESC").fetchall()
 
-            ON CONFLICT(id)
-            DO UPDATE SET
-                amount = income.amount + excluded.amount
 
-        """, (amount,))
+def edit_income(entry_id, amount, source, received_on):
+    source = _validate_income(amount, source, received_on)
+    with connect() as conn:
+        _income_lock(conn)
+        old = conn.execute("SELECT amount FROM income WHERE id=%s", (entry_id,)).fetchone()
+        if old is None:
+            raise ValueError("Income entry not found.")
+        _check_income_total(conn, amount-old["amount"])
+        return conn.execute("UPDATE income SET amount=%s, source=%s, received_on=%s WHERE id=%s RETURNING id, amount, source, received_on, created_at", (amount,source,received_on,entry_id)).fetchone()
 
-        new_income = conn.execute("""
-            SELECT amount
-            FROM income
-            WHERE id = 1
-        """).fetchone()["amount"]
 
-        return new_income
+def delete_income(entry_id):
+    with connect() as conn:
+        _income_lock(conn)
+        old = conn.execute("SELECT amount FROM income WHERE id=%s", (entry_id,)).fetchone()
+        if old is None:
+            raise ValueError("Income entry not found.")
+        _check_income_total(conn, -old["amount"])
+        conn.execute("DELETE FROM income WHERE id=%s", (entry_id,))
+        return old["amount"]
 
 if __name__ == "__main__":
 
-    initialize_database()
-
-    print("Database created successfully!")
+    raise SystemExit("Use the authenticated API, not this module directly.")

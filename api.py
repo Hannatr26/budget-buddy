@@ -2,8 +2,12 @@
 import os
 import secrets
 import sqlite3
+import httpx
+from uuid import UUID
+from urllib.parse import urlparse
 
 from decimal import Decimal
+from datetime import date
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel, Field
@@ -26,33 +30,70 @@ else:
 
 API_KEY = os.getenv("BUDGET_API_KEY")
 
-if not API_KEY:
+if BACKEND == "sqlite" and not API_KEY:
     raise RuntimeError("BUDGET_API_KEY is missing in .env")
 
 
-db.initialize_database()
+if BACKEND == "sqlite":
+    db.initialize_database()
+else:
+    SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+    SUPABASE_KEY = os.environ["SUPABASE_PUBLISHABLE_KEY"]
+    parsed = urlparse(SUPABASE_URL)
+    if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".supabase.co") or parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password or parsed.port:
+        raise RuntimeError("Expected HTTPS Supabase project URL")
+    if not SUPABASE_KEY.startswith("sb_publishable_"):
+        raise RuntimeError("Use a Supabase publishable key, not a secret key")
 
 
 # =====================================
 # API SECURITY
 # =====================================
 
-def verify_api_key(x_api_key: str = Header(default="")):
+async def authenticate(
+    x_api_key: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    if BACKEND == "sqlite":
+        if not secrets.compare_digest(x_api_key.encode(), API_KEY.encode()):
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        yield
+        return
 
-    if not secrets.compare_digest(
-        x_api_key.encode(),
-        API_KEY.encode()
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid API key"
-        )
+    # Cloud requests never fall back to the legacy shared API key.
+    scheme, _, access_token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not access_token or len(access_token) > 16384:
+        raise HTTPException(status_code=401, detail="Sign in required")
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+            response = await client.get(
+                SUPABASE_URL + "/auth/v1/user",
+                headers={"apikey": SUPABASE_KEY, "Authorization": "Bearer " + access_token},
+            )
+    except httpx.RequestError:
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+    if response.status_code in (400, 401, 403):
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    if response.status_code != 200:
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+    try:
+        user = response.json()
+        uid = str(UUID(user["id"]))
+        if user.get("is_anonymous") or not user.get("email_confirmed_at"):
+            raise ValueError("Unconfirmed account")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(status_code=401, detail="Verified account required")
+    token = db.current_user_id.set(uid)
+    try:
+        yield
+    finally:
+        db.current_user_id.reset(token)
 
 
 app = FastAPI(
     title="AI Budget Buddy API",
     version="0.1",
-    dependencies=[Depends(verify_api_key)],
+    dependencies=[Depends(authenticate)],
     telemetry={
         "tracing": False,
         "metrics": False,
@@ -466,55 +507,73 @@ def create_new_category(data: CategoryRequest):
 # =====================================
 
 class IncomeRequest(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    action: Literal["add", "set"] = "add"
+    source: str | None = Field(default=None, min_length=1, max_length=120)
+    received_on: date | None = None
 
-    amount: Decimal = Field(
-        gt=0,
-        max_digits=14,
-        decimal_places=2
-    )
 
-    action: Literal["add", "set"]
+class IncomeEditRequest(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    source: str = Field(min_length=1, max_length=120)
+    received_on: date | None = None
+
+
+def require_income_history():
+    if BACKEND != "postgresql":
+        raise HTTPException(status_code=501, detail="Income history requires PostgreSQL")
+
+
+@app.get("/income")
+def income_history():
+    require_income_history()
+    return db.get_income_entries()
 
 
 @app.post("/income")
 def manage_income(data: IncomeRequest):
-
     amount = int(data.amount * 100)
-
     try:
-
+        if BACKEND == "postgresql":
+            if data.action != "add":
+                raise ValueError("Edit individual income entries instead of replacing total income.")
+            if not data.source or data.received_on is None:
+                raise ValueError("Income source and received date are required.")
+            entry = db.add_income(amount, data.source, data.received_on)
+            return {"message": "Income added successfully!", "entry": entry, "summary": get_summary()}
         if data.action == "add":
-
             db.add_income(amount)
-
         else:
-
             db.set_income(amount)
-
     except ValueError as error:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
-        )
-
+        raise HTTPException(status_code=400, detail=str(error))
     except DatabaseError:
+        raise HTTPException(status_code=500, detail="Database error")
+    return {"message": "Income updated successfully!", "summary": get_summary()}
 
-        raise HTTPException(
-            status_code=500,
-            detail="Database error"
-        )
 
-    return {
+@app.patch("/income/{entry_id}")
+def update_income(entry_id: int, data: IncomeEditRequest):
+    require_income_history()
+    try:
+        entry = db.edit_income(entry_id, int(data.amount*100), data.source, data.received_on)
+    except ValueError as error:
+        raise HTTPException(status_code=404 if str(error)=="Income entry not found." else 400, detail=str(error))
+    except DatabaseError:
+        raise HTTPException(status_code=500, detail="Database error")
+    return {"message": "Income updated successfully!", "entry": entry, "summary": get_summary()}
 
-        "message": (
-            "Income added successfully!"
-            if data.action == "add"
-            else "Income updated successfully!"
-        ),
 
-        "summary": get_summary()
-    }
+@app.delete("/income/{entry_id}")
+def reverse_income(entry_id: int):
+    require_income_history()
+    try:
+        removed = db.delete_income(entry_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404 if str(error)=="Income entry not found." else 400, detail=str(error))
+    except DatabaseError:
+        raise HTTPException(status_code=500, detail="Database error")
+    return {"message": "Income reversed successfully!", "removed": removed, "summary": get_summary()}
 
 
 # =====================================
