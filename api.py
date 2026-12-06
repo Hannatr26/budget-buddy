@@ -8,10 +8,21 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel, Field
 
-import database as db
+load_dotenv(interpolate=False)
 
-
-load_dotenv()
+# Keep local SQLite development intact; cloud opts in explicitly.
+BACKEND = os.getenv("BUDGET_DB_BACKEND", "sqlite").lower()
+if BACKEND == "postgresql":
+    import psycopg
+    import database_postgres as db
+    DatabaseError = psycopg.Error
+    IntegrityError = psycopg.IntegrityError
+elif BACKEND == "sqlite":
+    import database as db
+    DatabaseError = sqlite3.Error
+    IntegrityError = sqlite3.IntegrityError
+else:
+    raise RuntimeError("Unknown BUDGET_DB_BACKEND")
 
 API_KEY = os.getenv("BUDGET_API_KEY")
 
@@ -61,6 +72,9 @@ def money(paise):
 
 
 def get_summary():
+
+    if BACKEND == "postgresql":
+        return db.get_summary()
 
     income = db.get_income() or 0
 
@@ -189,7 +203,7 @@ def record_transaction(data: TransactionRequest):
             detail=str(error)
         )
 
-    except sqlite3.Error:
+    except DatabaseError:
 
         raise HTTPException(
             status_code=500,
@@ -285,7 +299,9 @@ def reverse_transaction(transaction_id: int):
 
     try:
 
-        db.delete_transaction(transaction_id)
+        restored = db.delete_transaction(transaction_id)
+        if BACKEND == "sqlite":
+            restored = transaction["amount"]
 
     except ValueError as error:
 
@@ -298,7 +314,7 @@ def reverse_transaction(transaction_id: int):
 
         "message": "Transaction reversed successfully",
 
-        "restored": transaction["amount"],
+        "restored": restored,
 
         "summary": get_summary()
     }
@@ -347,7 +363,7 @@ def update_allocation(
             detail=str(error)
         )
 
-    except sqlite3.Error:
+    except DatabaseError:
 
         raise HTTPException(
             status_code=500,
@@ -423,14 +439,14 @@ def create_new_category(data: CategoryRequest):
             detail=str(error)
         )
 
-    except sqlite3.IntegrityError:
+    except IntegrityError:
 
         raise HTTPException(
             status_code=400,
             detail="Category already exists or is invalid."
         )
 
-    except sqlite3.Error:
+    except DatabaseError:
 
         raise HTTPException(
             status_code=500,
@@ -482,7 +498,7 @@ def manage_income(data: IncomeRequest):
             detail=str(error)
         )
 
-    except sqlite3.Error:
+    except DatabaseError:
 
         raise HTTPException(
             status_code=500,
@@ -527,7 +543,7 @@ def update_transaction(
             detail=str(error)
         )
 
-    except sqlite3.Error:
+    except DatabaseError:
 
         raise HTTPException(
             status_code=500,

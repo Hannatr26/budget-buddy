@@ -30,6 +30,8 @@ packaging==26.4
 pandas==3.1.2
 pillow==13.0.0
 protobuf==7.36.2
+psycopg==3.3.9
+psycopg-binary==3.3.9
 pyarrow==26.0.1
 pyasn1==0.6.5
 pyasn1_modules==0.4.2
