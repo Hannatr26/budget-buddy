@@ -1,4 +1,4 @@
-"""Read-only rehearsal by default; rolls back even on success."""
+"""Rehearse by default; --apply commits schema only after rolled-back tests."""
 import argparse
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -12,8 +12,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--env', default='.env')
     parser.add_argument('--owner', required=True, type=UUID)
+    parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     env = dotenv_values(args.env, interpolate=False)
+    if args.apply and (not env.get('DB_APP_PASSWORD') or len(env['DB_APP_PASSWORD']) < 32):
+        raise SystemExit('Configure a strong DB_APP_PASSWORD first')
     kwargs = dict(host=env['DB_HOST'], port=env.get('DB_PORT','5432'),
                   dbname=env.get('DB_NAME','postgres'), user=env['DB_USER'],
                   password=env['DB_PASSWORD'], sslmode=env.get('DB_SSLMODE','require'), connect_timeout=15)
@@ -26,6 +29,7 @@ def main():
             conn.execute("SET LOCAL lock_timeout = '5s'")
             conn.execute("SELECT set_config('budget_buddy.migration_owner', %s, true)", (str(args.owner),))
             conn.execute(Path(__file__).with_name('multiuser_schema.sql').read_text())
+            conn.execute("SAVEPOINT security_tests")
             # Temporarily grant role to current admin for testing. Rolled back below.
             from psycopg import sql
             admin = conn.execute('SELECT current_user').fetchone()[0]
@@ -65,9 +69,26 @@ def main():
             print('Cross-user income update, delete and insert blocked')
             counts(str(args.owner))
             assert conn.execute('SELECT sum(amount) FROM budget_buddy.income').fetchone()[0] == before + 300
-        finally:
+            # Remove every test write, temporary grant and session setting.
+            conn.execute("ROLLBACK TO SAVEPOINT security_tests")
+            conn.execute("RELEASE SAVEPOINT security_tests")
+            assert conn.execute('SELECT current_user').fetchone()[0] == admin
+            assert tuple(conn.execute(sql.SQL('SELECT count(*) FROM budget_buddy.{}').format(sql.Identifier(t))).fetchone()[0] for t in tables) == (1,14,13)
+            assert conn.execute('SELECT sum(amount) FROM budget_buddy.income').fetchone()[0] == before
+            if args.apply:
+                # Encrypt locally so the SQL statement does not contain the cleartext password.
+                conn.execute("SET LOCAL password_encryption = 'scram-sha-256'")
+                verifier = conn.pgconn.encrypt_password(env['DB_APP_PASSWORD'].encode(), b'budget_buddy_app').decode()
+                if not verifier.startswith('SCRAM-SHA-256$'):
+                    raise RuntimeError('Expected SCRAM password verifier')
+                conn.execute(sql.SQL('ALTER ROLE budget_buddy_app LOGIN PASSWORD {}').format(sql.Literal(verifier)))
+                conn.commit()
+            else:
+                conn.rollback()
+        except Exception:
             conn.rollback()
-    print('DRY RUN PASSED — all changes rolled back')
+            raise
+    print('MIGRATION COMMITTED — test records rolled back' if args.apply else 'DRY RUN PASSED — all changes rolled back')
 
 if __name__ == '__main__':
     main()
