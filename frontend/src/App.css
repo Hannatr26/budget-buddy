@@ -780,3 +780,12 @@ button:disabled {
     padding: 20px;
   }
 }
+
+.auth-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #f1f5f2; }
+.auth-card { width: 100%; max-width: 420px; background: white; border: 1px solid #dce6df; border-radius: 22px; padding: 28px; box-shadow: 0 12px 45px #174c3c12; }
+.auth-card form { display: grid; gap: 12px; margin: 24px 0; }
+.auth-card label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+.auth-card input { width: 100%; padding: 12px; border: 1px solid #dce6df; border-radius: 10px; }
+.auth-links, .account-controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
+.account-controls small { overflow-wrap: anywhere; }
+.auth-card h1 { margin: 16px 0 8px; }

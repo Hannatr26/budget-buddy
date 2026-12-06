@@ -1,13 +1,19 @@
+import { supabase } from "./supabase";
+
+export function createApi(userId) {
 
 async function request(
     endpoint,
     method = "GET",
     data = null
   ) {
+    const { data: { session }, error } = await supabase.auth.getSession();
+    if (error || !session || session.user.id !== userId) throw new Error("Session expired or changed. Sign in again.");
     const options = {
       method,
       headers: {
         "Content-Type": "application/json",
+        Authorization: `Bearer ${session.access_token}`,
       },
       cache: "no-store",
     };
@@ -21,7 +27,7 @@ async function request(
       options
     );
   
-    const result = await response.json();
+    const result = await response.json().catch(() => ({}));
   
     if (!response.ok) {
       const detail = result.detail;
@@ -36,7 +42,7 @@ async function request(
     return result;
   }
   
-  export const api = {
+  return {
   
     getSummary: () =>
       request("/summary"),
@@ -60,8 +66,10 @@ async function request(
     recordTransaction: (data) =>
       request("/transactions", "POST", data),
   
-    updateIncome: (data) =>
-      request("/income", "POST", data),
+    getIncome: () => request("/income"),
+    addIncome: (data) => request("/income", "POST", data),
+    editIncome: (id, data) => request(`/income/${id}`, "PATCH", data),
+    reverseIncome: (id) => request(`/income/${id}`, "DELETE"),
   
     editTransaction: (id, data) =>
       request(`/transactions/${id}`, "PATCH", data),
@@ -70,3 +78,4 @@ async function request(
       request(`/transactions/${id}`, "DELETE"),
   };
   
+}

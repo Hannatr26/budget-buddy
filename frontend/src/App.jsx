@@ -1,6 +1,7 @@
 
-import { useState, useEffect, useCallback } from "react";
-import { api } from "./api";
+import { useState, useEffect, useCallback, useMemo } from "react";
+import { createApi } from "./api";
+import { AuthGate } from "./AuthGate";
 import "./App.css";
 
 
@@ -525,7 +526,7 @@ function HistoryPage({
 // INCOME PAGE
 // =====================================
 
-function IncomePage({ summary, onAction }) {
+function IncomePage({ summary, incomeEntries, onAction }) {
 
   return (
     <>
@@ -563,16 +564,25 @@ function IncomePage({ summary, onAction }) {
           + Add income
         </button>
 
-        <button
-          className="secondary-button"
-          onClick={() =>
-            onAction("income", { action: "set" })
-          }
-        >
-          Set total income
-        </button>
-
       </div>
+      <section className="panel">
+        <h2>Income history</h2>
+        {!incomeEntries.length && <p className="muted">No income recorded yet.</p>}
+        {incomeEntries.map(entry => (
+          <div className="transaction-row" key={entry.id}>
+            <div className="category-icon">₹</div>
+            <div className="transaction-info">
+              <h3>{entry.source}</h3>
+              <small>{entry.received_on || "Original receipt date unknown"}</small>
+            </div>
+            <strong className="success">+{money(entry.amount)}</strong>
+            <div className="transaction-actions">
+              <button className="secondary-button" onClick={() => onAction("incomeEdit", entry)}>Edit</button>
+              <button className="danger-button" onClick={() => onAction("incomeReverse", entry)}>Reverse</button>
+            </div>
+          </div>
+        ))}
+      </section>
 
     </>
   );
@@ -585,6 +595,7 @@ function IncomePage({ summary, onAction }) {
 
 function ActionModal({
   modal,
+  api,
   categories,
   onClose,
   onSuccess
@@ -593,7 +604,7 @@ function ActionModal({
   const { type, item } = modal;
 
   const [amount, setAmount] = useState(
-    type === "edit" ? rupees(item.amount) : ""
+    ["edit", "incomeEdit"].includes(type) ? rupees(item.amount) : ""
   );
 
   const [name, setName] = useState("");
@@ -621,8 +632,9 @@ function ActionModal({
   const [allocationAction, setAllocationAction] =
     useState("increase");
 
-  const [incomeAction, setIncomeAction] =
-    useState(item?.action || "add");
+  const [source, setSource] = useState(item?.source || "");
+  const [receivedOn, setReceivedOn] = useState(type === "incomeEdit" ? (item.received_on || "") : new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()));
+  const isReversal = type === "reverse" || type === "incomeReverse";
 
   const [busy, setBusy] = useState(false);
 
@@ -632,7 +644,9 @@ function ActionModal({
     category: "Create category",
     allocation: "Modify allocation",
     record: "Record transaction",
-    income: "Manage income",
+    income: "Add income",
+    incomeEdit: "Edit income",
+    incomeReverse: "Reverse income",
     edit: "Edit transaction",
     reverse: "Reverse transaction"
   };
@@ -656,7 +670,7 @@ function ActionModal({
 
     // Validate monetary input.
 
-    if (type !== "reverse") {
+    if (!isReversal) {
 
       if (
         !/^\d+(\.\d{1,2})?$/.test(amount.trim()) ||
@@ -706,10 +720,11 @@ function ActionModal({
 
       } else if (type === "income") {
 
-        result = await api.updateIncome({
-          amount: amount.trim(),
-          action: incomeAction
-        });
+        result = await api.addIncome({ amount: amount.trim(), source: source.trim(), received_on: receivedOn, action: "add" });
+      } else if (type === "incomeEdit") {
+        result = await api.editIncome(item.id, { amount: amount.trim(), source: source.trim(), received_on: receivedOn || null });
+      } else if (type === "incomeReverse") {
+        result = await api.reverseIncome(item.id);
 
       } else if (type === "edit") {
 
@@ -888,34 +903,17 @@ function ActionModal({
 
           )}
 
-          {type === "income" && (
-
+          {(type === "income" || type === "incomeEdit") && (
             <>
-
-              <label>Income action</label>
-
-              <select
-                value={incomeAction}
-                onChange={e =>
-                  setIncomeAction(e.target.value)
-                }
-              >
-
-                <option value="add">
-                  Add to existing income
-                </option>
-
-                <option value="set">
-                  Replace total income
-                </option>
-
-              </select>
-
+              <label htmlFor="income-source">Income source</label>
+              <input id="income-source" value={source} onChange={e => setSource(e.target.value)} required maxLength={120} placeholder="Salary, freelance, bonus..." />
+              <label htmlFor="income-date">Received date</label>
+              <input id="income-date" type="date" value={receivedOn} onChange={e => setReceivedOn(e.target.value)} required={type === "income" || !!item.received_on} />
             </>
-
           )}
+          {type === "incomeReverse" && <div className="warning-box">Reverse {item.source}: {money(item.amount)}? This permanently removes the entry. Existing allocations must remain covered.</div>}
 
-          {type !== "reverse" && (
+          {!isReversal && (
 
             <>
 
@@ -1003,7 +1001,7 @@ function ActionModal({
             >
               {busy
                 ? "Saving..."
-                : type === "reverse"
+                : isReversal
                   ? "Confirm reversal"
                   : "Save"}
             </button>
@@ -1023,7 +1021,8 @@ function ActionModal({
 // MAIN APPLICATION
 // =====================================
 
-function App() {
+function Dashboard({ session, signOut }) {
+  const api = useMemo(() => createApi(session.user.id), [session.user.id]);
 
   const [page, setPage] = useState("Overview");
 
@@ -1042,17 +1041,18 @@ function App() {
 
     try {
 
-      const [summary, categories, transactions] =
+      const [summary, categories, transactions, incomeEntries] =
         await Promise.all([
           api.getSummary(),
           api.getCategories(),
-          api.getTransactions()
+          api.getTransactions(),
+          api.getIncome()
         ]);
 
       setData({
         summary,
         categories,
-        transactions
+        transactions, incomeEntries
       });
 
       setUpdatedAt(
@@ -1069,7 +1069,7 @@ function App() {
 
     }
 
-  }, []);
+  }, [api]);
 
 
   useEffect(() => {
@@ -1113,6 +1113,7 @@ function App() {
     return (
 
       <div className="loading-page">
+        <button className="secondary-button" onClick={signOut}>Sign out</button>
 
         <h1>Budget Buddy</h1>
 
@@ -1145,7 +1146,7 @@ function App() {
   const {
     summary,
     categories,
-    transactions
+    transactions, incomeEntries
   } = data;
 
 
@@ -1187,6 +1188,7 @@ function App() {
 
         </nav>
 
+        <div className="account-controls"><small>{session.user.email}</small><button className="secondary-button" onClick={signOut}>Sign out</button></div>
         <div className="sidebar-balance">
 
           <small>Unallocated balance</small>
@@ -1298,6 +1300,7 @@ function App() {
         {page === "Income" && (
 
           <IncomePage
+            incomeEntries={incomeEntries}
             summary={summary}
             onAction={openAction}
           />
@@ -1315,6 +1318,7 @@ function App() {
       {modal && (
 
         <ActionModal
+          api={api}
           modal={modal}
           categories={categories}
           onClose={() => setModal(null)}
@@ -1327,4 +1331,6 @@ function App() {
   );
 }
 
-export default App;
+export default function App() {
+  return <AuthGate>{(session, signOut) => <Dashboard key={session.user.id} session={session} signOut={signOut} />}</AuthGate>;
+}
