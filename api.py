@@ -619,3 +619,8 @@ def update_transaction(
 
         "summary": get_summary()
     }
+
+# Telegram linking uses the same verified Supabase dependency as all cloud routes.
+if BACKEND == 'postgresql':
+    from telegram_links import router as telegram_router
+    app.include_router(telegram_router)

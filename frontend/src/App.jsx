@@ -1,3 +1,4 @@
+import TelegramLink from "./TelegramLink";
 
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { createApi } from "./api";
@@ -1307,6 +1308,8 @@ function Dashboard({ session, signOut }) {
 
         )}
 
+
+        {page === "Overview" && <TelegramLink userId={session.user.id} />}
 
         <footer>
           Budget Buddy · Connected to FastAPI
