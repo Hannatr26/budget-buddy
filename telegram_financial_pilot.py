@@ -70,6 +70,7 @@ def execute(tid,p):
 async def record(update,context):
     if not private(update): return
     try:
+        context.user_data.pop('ai_pending',None)
         args=context.args
         if len(args)<2 or not re.fullmatch(r'[0-9]{1,18}',args[0]) or not re.fullmatch(r'[0-9]{1,12}(\.[0-9]{1,2})?',args[1]): raise ValueError('Use /expense CATEGORY_ID AMOUNT description or /invest CATEGORY_ID AMOUNT description. See /categories.')
         cid=int(args[0]); amount=int(Decimal(args[1])*100)
@@ -105,6 +106,7 @@ async def confirm(update,context):
 async def start(update,context):
     if not private(update): return
     context.user_data.pop('pending',None)
+    context.user_data.pop('ai_pending',None)
     if context.args: await link_start(update,context); return
     await send(update,'Budget Buddy financial pilot\nConnect through your dashboard first.\n/balance - summary\n/categories - category IDs\n/history - recent transactions\n/expense ID AMOUNT description\n/invest ID AMOUNT description\n/dashboard - website',keyboard())
 
@@ -116,5 +118,7 @@ if __name__=='__main__':
     for cmd,handler in [('start',start),('dashboard',dashboard),('balance',reader),('categories',reader),('history',reader),('expense',record),('invest',record)]: app.add_handler(CommandHandler(cmd,handler))
     app.add_handler(CallbackQueryHandler(link_decision,pattern=r'^link(yes|no):[0-9a-f]{32}$'))
     app.add_handler(CallbackQueryHandler(confirm,pattern=r'^(yes|no):[0-9a-f]{32}$'))
-    app.add_handler(MessageHandler(filters.TEXT,other))
+    from telegram_ai import install
+    ai_text=install(app,linked,private,send,money,keyboard)
+    app.add_handler(MessageHandler(filters.TEXT,ai_text))
     app.run_polling(drop_pending_updates=True,allowed_updates=['message','callback_query'])
