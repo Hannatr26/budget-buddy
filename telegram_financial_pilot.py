@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 import database_postgres as db
-from telegram_link_bot import start as link_start, dashboard, private, verify_bot, keyboard, db_call
+from telegram_link_bot import start as link_start, dashboard, private, verify_bot, keyboard, db_call, link_decision
 
 @contextmanager
 def linked(telegram_id, expected=None):
@@ -114,6 +114,7 @@ async def other(update,context):
 if __name__=='__main__':
     app=Application.builder().token(os.environ['TELEGRAM_BOT_TOKEN']).post_init(verify_bot).concurrent_updates(False).build()
     for cmd,handler in [('start',start),('dashboard',dashboard),('balance',reader),('categories',reader),('history',reader),('expense',record),('invest',record)]: app.add_handler(CommandHandler(cmd,handler))
+    app.add_handler(CallbackQueryHandler(link_decision,pattern=r'^link(yes|no):[0-9a-f]{32}$'))
     app.add_handler(CallbackQueryHandler(confirm,pattern=r'^(yes|no):[0-9a-f]{32}$'))
     app.add_handler(MessageHandler(filters.TEXT,other))
     app.run_polling(drop_pending_updates=True,allowed_updates=['message','callback_query'])

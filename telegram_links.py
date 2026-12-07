@@ -28,14 +28,14 @@ def check_rls(conn):
 def status():
     with connection() as conn:
         check_rls(conn)
-        row = conn.execute('SELECT telegram_id, confirmed_at, expires_at > now() AS valid FROM telegram_links').fetchone()
+        row = conn.execute('SELECT telegram_id, confirmed_at, expires_at > now() AS valid, request_id, approved_at, telegram_name, telegram_username FROM telegram_links').fetchone()
     if not row:
         return {'state': 'unlinked'}
     if row['confirmed_at']:
         return {'state': 'linked', 'telegram_id': str(row['telegram_id'])}
     if not row['valid']:
         return {'state': 'expired'}
-    return {'state': 'claimed' if row['telegram_id'] else 'pending', 'telegram_id': str(row['telegram_id']) if row['telegram_id'] else None}
+    return {'state': 'approved' if row['approved_at'] else 'claimed' if row['telegram_id'] else 'pending', 'telegram_id': str(row['telegram_id']) if row['telegram_id'] else None, 'request_id': row['request_id'], 'telegram_name': row['telegram_name'], 'telegram_username': row['telegram_username']}
 
 
 @router.post('/link')
@@ -49,7 +49,7 @@ def issue():
         row = conn.execute('''INSERT INTO telegram_links (token_hash, expires_at)
             VALUES (%s, now()+interval '5 minutes')
             ON CONFLICT (user_id) DO UPDATE SET token_hash=excluded.token_hash,
-            expires_at=excluded.expires_at, telegram_id=NULL, confirmation_hash=NULL
+            expires_at=excluded.expires_at, telegram_id=NULL, confirmation_hash=NULL, request_id=NULL, browser_hash=NULL, approved_at=NULL, telegram_name=NULL, telegram_username=NULL
             WHERE telegram_links.confirmed_at IS NULL RETURNING user_id''', (digest(token),)).fetchone()
         if not row:
             raise HTTPException(409, 'Unlink your current Telegram account first')
@@ -81,3 +81,47 @@ def unlink():
         check_rls(conn)
         conn.execute('DELETE FROM telegram_links')
     return {'state': 'unlinked'}
+
+
+@router.post('/link-v2')
+def issue_v2():
+    username = os.getenv('TELEGRAM_BOT_USERNAME', '').lstrip('@')
+    if not re.fullmatch(r'[A-Za-z0-9_]{5,32}', username) or not username.lower().endswith('bot'):
+        raise HTTPException(503, 'Telegram linking is not configured')
+    token = 'v2_' + secrets.token_urlsafe(32)
+    browser_secret = secrets.token_urlsafe(32)
+    request_id = secrets.token_hex(16)
+    with connection() as conn:
+        check_rls(conn)
+        row = conn.execute("""INSERT INTO telegram_links (token_hash,expires_at,request_id,browser_hash)
+            VALUES (%s,clock_timestamp()+interval '5 minutes',%s,%s)
+            ON CONFLICT (user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at,
+            request_id=excluded.request_id,browser_hash=excluded.browser_hash,telegram_id=NULL,confirmation_hash=NULL,
+            approved_at=NULL,telegram_name=NULL,telegram_username=NULL
+            WHERE telegram_links.confirmed_at IS NULL RETURNING user_id""", (digest(token),request_id,digest(browser_secret))).fetchone()
+        if not row:
+            raise HTTPException(409, 'Disconnect your current Telegram account first')
+    return {'url': f'https://t.me/{username}?start={token}', 'request_id':request_id,'browser_secret':browser_secret,'expires_in':300}
+
+
+class BrowserConfirmation(BaseModel):
+    request_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    browser_secret: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
+    telegram_id: str = Field(pattern=r'^[1-9][0-9]{0,15}$')
+
+
+@router.post('/confirm-v2')
+def confirm_v2(data: BrowserConfirmation):
+    try:
+        with connection() as conn:
+            check_rls(conn)
+            row = conn.execute("""UPDATE telegram_links SET confirmed_at=clock_timestamp(), token_hash=NULL,
+                confirmation_hash=NULL,browser_hash=NULL,request_id=NULL,approved_at=NULL
+                WHERE request_id=%s AND browser_hash=%s AND telegram_id=%s AND approved_at IS NOT NULL
+                AND confirmed_at IS NULL AND expires_at>clock_timestamp() RETURNING telegram_id""",
+                (data.request_id,digest(data.browser_secret),int(data.telegram_id))).fetchone()
+            if not row:
+                raise HTTPException(400,'Connection changed, expired or not approved. Create a new link.')
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409,'This Telegram account is already linked') from None
+    return {'state':'linked','telegram_id':str(row['telegram_id'])}

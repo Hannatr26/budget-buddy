@@ -8,7 +8,7 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 
 load_dotenv(Path(__file__).resolve().parent / '.env', interpolate=False)
 DASHBOARD = 'https://budget-buddy-ljqs.netlify.app'
@@ -44,6 +44,15 @@ async def start(update, context):
     try:
         if context.args:
             token = context.args[0]
+            if len(context.args) == 1 and re.fullmatch(r'v2_[A-Za-z0-9_-]{43}', token):
+                user = update.effective_user
+                rid = await asyncio.to_thread(db_call, 'SELECT budget_buddy.claim_telegram_link_v2(%s,%s,%s,%s)', (digest(token),user.id,user.full_name,user.username))
+                if not rid:
+                    await update.effective_message.reply_text('Link invalid, expired, used or already connected. Return to your original browser.')
+                    return
+                markup = InlineKeyboardMarkup([[InlineKeyboardButton('Approve connection',callback_data='linkyes:'+rid),InlineKeyboardButton('Cancel',callback_data='linkno:'+rid)]])
+                await update.effective_message.reply_text('Connect this Telegram account to Budget Buddy?\nOnly approve if you just requested this connection.\nYour Telegram ID: '+str(user.id)+'\nRequest reference: '+rid[:8]+'\nAfter approval, return to the original browser (not Open Dashboard).',reply_markup=markup)
+                return
             if len(context.args) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
                 await update.effective_message.reply_text('Invalid link. Generate a new link in your dashboard.', reply_markup=keyboard())
                 return
@@ -58,6 +67,20 @@ async def start(update, context):
         await update.effective_message.reply_text('Telegram account linked. Financial commands are coming in the next upgrade.' if linked else 'Sign in to Budget Buddy and choose Connect Telegram to begin.', reply_markup=keyboard())
     except Exception:
         await update.effective_message.reply_text('Linking service unavailable. Try again later or create a fresh link.', reply_markup=keyboard())
+
+
+async def link_decision(update, context):
+    q=update.callback_query
+    if not private(update):
+        await q.answer('Private chats only.'); return
+    await q.answer()
+    choice,rid=q.data.split(':',1)
+    try:
+        ok=await asyncio.to_thread(db_call,'SELECT budget_buddy.approve_telegram_link_v2(%s,%s,%s)',(rid,update.effective_user.id,choice=='linkyes'))
+        message=('Approved. Switch back to the original browser, check your Telegram identity and tap Confirm connection.' if choice=='linkyes' else 'Connection cancelled.') if ok else 'This request is no longer active. Return to your browser.'
+        await q.edit_message_text(message)
+    except Exception:
+        await update.effective_message.reply_text('Could not verify approval. Return to your browser and check the status.')
 
 
 async def dashboard(update, context):
@@ -81,5 +104,6 @@ if __name__ == '__main__':
     app = Application.builder().token(os.environ['TELEGRAM_BOT_TOKEN']).post_init(verify_bot).build()
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CommandHandler('dashboard', dashboard))
+    app.add_handler(CallbackQueryHandler(link_decision,pattern=r'^link(yes|no):[0-9a-f]{32}$'))
     app.add_handler(MessageHandler(filters.ALL, other))
-    app.run_polling(drop_pending_updates=True, allowed_updates=['message'])
+    app.run_polling(drop_pending_updates=True, allowed_updates=['message','callback_query'])
