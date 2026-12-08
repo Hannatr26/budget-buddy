@@ -107,8 +107,9 @@ async def start(update,context):
     if not private(update): return
     context.user_data.pop('pending',None)
     context.user_data.pop('ai_pending',None)
+    context.user_data.pop('ai_previous',None)
     if context.args: await link_start(update,context); return
-    await send(update,'Budget Buddy financial pilot\nConnect through your dashboard first.\n/balance - summary\n/categories - category IDs\n/history - recent transactions\n/expense ID AMOUNT description\n/invest ID AMOUNT description\n/dashboard - website',keyboard())
+    await send(update,'Budget Buddy\nConnect through your dashboard first.\nTry: Petrol 500, show my balance, or add category.\n/ai_on - enable local assistant\n/ai_off - pause local assistant for this bot session\n/balance - summary\n/categories - category IDs\n/history - recent transactions\n/expense ID AMOUNT description\n/invest ID AMOUNT description\n/dashboard - website',keyboard())
 
 async def other(update,context):
     if private(update): await send(update,'Use /start for available commands. Natural language is not enabled in this pilot.')

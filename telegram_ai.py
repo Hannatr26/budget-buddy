@@ -1,6 +1,5 @@
-"""Restricted synthetic Gemini pilot, plugged into existing linked Telegram bot."""
+"""Private local language processing for linked Telegram accounts."""
 import asyncio
-import os
 import re
 import secrets
 from datetime import date, datetime
@@ -17,10 +16,10 @@ from category_dialog import parse_reply, plan_category
 # The running bot supplies its existing identity-lock and private-chat helpers.
 def install(app, linked, private, send, money, keyboard):
     def allowed(identity):
-        return bool(os.getenv('BUDGET_AI_TEST_USER_ID')) and identity[0] == os.getenv('BUDGET_AI_TEST_USER_ID')
+        return bool(identity and identity[0])
     def snapshot(tid, expected=None):
         with linked(tid,expected) as identity:
-            if not allowed(identity): raise ValueError('Gemini is restricted to the fictional-data test account. Use /start for regular commands.')
+            if not allowed(identity): raise ValueError('Connect your Telegram account from the dashboard first.')
             return identity,db.get_categories()
     def pending(context):
         return context.user_data.get('ai_pending')
@@ -31,18 +30,19 @@ def install(app, linked, private, send, money, keyboard):
         try:
             identity,_=await asyncio.to_thread(snapshot,update.effective_user.id)
             context.user_data['ai_enabled']=identity
+            context.user_data.pop('ai_disabled',None)
             context.user_data.pop('ai_pending',None)
             context.user_data.pop('ai_previous',None)
-            await send(update,'Synthetic AI test enabled. Use fictional messages and categories only. Google may review or use free-tier inputs. Send /ai_off to stop. Try: Movie ticket 500.')
+            await send(update,'Local budget assistant enabled. Try: Movie ticket 500. Your messages are interpreted on our server, without Gemini. Send /ai_off to stop.')
         except ValueError as e: await send(update,str(e))
-        except Exception: await send(update,'AI test unavailable.')
+        except Exception: await send(update,'Local assistant unavailable.')
     async def off(update,context):
         if not private(update): return
-        context.user_data.pop('ai_enabled',None); context.user_data.pop('ai_pending',None); context.user_data.pop('ai_previous',None)
-        await send(update,'AI test disabled. Regular commands still work.')
+        context.user_data['ai_disabled']=True; context.user_data.pop('ai_enabled',None); context.user_data.pop('ai_pending',None); context.user_data.pop('ai_previous',None)
+        await send(update,'Local assistant disabled. Regular commands still work.')
     def atomic(tid,p,commit=False):
         with linked(tid,p['identity']):
-            if not allowed(p['identity']): raise ValueError('AI test disabled.')
+            if not allowed(p['identity']): raise ValueError('Local assistant disabled.')
             return budget_actions.apply(p,commit)
     async def stage(update,context,p,text,rows,mode):
         p['nonce']=secrets.token_hex(12); p['time']=monotonic(); p['mode']=mode
@@ -68,13 +68,13 @@ def install(app, linked, private, send, money, keyboard):
         cats=[c for c in cats if c['id']!=p['cid'] and c['remaining']>=p['extra']] if source else [c for c in cats if c['group_name']==p['group']]
         if len(cats)>50: raise ValueError('Too many categories. Use dashboard.')
         p['choices']=[c['id'] for c in cats]
-        rows=[[(c['name'][:60],f's{i}')] for i,c in enumerate(cats)]
+        rows=[[((c['name']+' ('+c['group_name']+')')[:80],f's{i}')] for i,c in enumerate(cats)]
         if not source: rows.append([('Create '+(p.get('name') or 'new category')[:45],'a')]); rows.append([('Enter different new name','b')])
         rows.append([('Cancel','n')])
         await stage(update,context,p,'Choose funding category:' if source else ('Suggested category: '+p['name']+'\nChoose existing category or create a new one:' if p.get('name') else 'Choose existing category or create a new one:'),rows,'source' if source else 'choose')
     def local_read(tid,identity,action,cid):
         with linked(tid,identity):
-            if not allowed(identity): raise ValueError('AI test disabled.')
+            if not allowed(identity): raise ValueError('Local assistant disabled.')
             if action=='balance':
                 s=db.get_summary(); return '\n'.join(f'{k}: {money(s[v])}' for k,v in [('Income','income'),('Unallocated','unallocated'),('Expense balance','expense_balance'),('To invest','investment_balance')])
             if action=='category_balance':
@@ -84,7 +84,7 @@ def install(app, linked, private, send, money, keyboard):
             return '\n'.join(f"{t['name']}: {money(t['amount'])}" for t in db.get_transactions()[:5]) or 'No transactions yet.'
     def find_records(tid,identity,r):
         with linked(tid,identity):
-            if not allowed(identity): raise ValueError('AI test disabled.')
+            if not allowed(identity): raise ValueError('Local assistant disabled.')
             income=r.action in ('edit_income','reverse_income')
             rows=db.get_income_entries() if income else db.get_transactions()
             query=r.query.strip().casefold()
@@ -98,6 +98,7 @@ def install(app, linked, private, send, money, keyboard):
                     return d is not None and (d.year,d.month)==(today.year,today.month)
                 rows=[x for x in rows if month_match(x)]
             if r.action=='spending': rows=[x for x in rows if x['group_name']=='Expense']
+            if not income and r.group: rows=[x for x in rows if x['group_name']==r.group]
             if r.latest: rows=rows[:1]
             return rows
     async def record_selection(update,context,p,rows):
@@ -115,7 +116,7 @@ def install(app, linked, private, send, money, keyboard):
         await stage(update,context,p,'Select the exact record to change (up to 20 matches):',buttons,'records')
     def free_amount(tid,identity):
         with linked(tid,identity):
-            if not allowed(identity): raise ValueError('AI test disabled.')
+            if not allowed(identity): raise ValueError('Local assistant disabled.')
             return db.get_unallocated()
     def original_note(p):
         o=p.get('original')
@@ -158,9 +159,15 @@ def install(app, linked, private, send, money, keyboard):
         if not private(update): return
         old=context.user_data.get('ai_pending'); context.user_data.pop('pending',None)
         identity=context.user_data.get('ai_enabled')
-        if not identity: await send(update,'Use /start for commands. Synthetic AI testers can use /ai_on.'); return
+        if context.user_data.get('ai_disabled'): await send(update,'Local assistant disabled. Use /ai_on to enable it.'); return
+        if not identity:
+            try:
+                identity,_=await asyncio.to_thread(snapshot,update.effective_user.id)
+                context.user_data['ai_enabled']=identity
+            except ValueError as e: await send(update,str(e)); return
+            except Exception: await send(update,'Unable to verify your linked account.'); return
         text=update.message.text.strip()
-        if text.startswith('/') or not 0<len(text)<=500: await send(update,'Send one fictional request, up to 500 characters.'); return
+        if text.startswith('/') or not 0<len(text)<=500: await send(update,'Send one financial request, up to 500 characters.'); return
         if text.casefold() in ('cancel','cancel everything','start over','new request'):
             context.user_data.pop('ai_pending',None); context.user_data.pop('ai_previous',None)
             await send(update,'Cancelled pending request. No change made. Send a new request.'); return
@@ -185,11 +192,11 @@ def install(app, linked, private, send, money, keyboard):
             previous=context.user_data.pop('ai_previous',None)
             prior=previous[2] if previous and previous[0]==identity and monotonic()-previous[1]<=300 else None
             r=await asyncio.wait_for(interpret(text,cats,prior),timeout=40)
-            # Verify the account again after the external call.
+            # Recheck linked identity before using the parsed intent.
             await asyncio.to_thread(snapshot,update.effective_user.id,identity)
             if r.action=='clarify':
                 context.user_data['ai_previous']=(identity,monotonic(),text if not prior else (prior+' / '+text)[-1000:])
-                await send(update,'Please clarify the missing category, amount, date or record. I will remember this request for five minutes.'); return
+                await send(update,'I could not interpret that safely. Try one request, e.g. Petrol 500, Add category, or Move 1000 from Petrol to Groceries. For an income date, reply Today or Yesterday.'); return
             if r.action in ('search','spending'):
                 rows=await asyncio.to_thread(find_records,update.effective_user.id,identity,r)
                 if r.action=='spending': await send(update,f"Matching expenses: {len(rows)}\nTotal: {money(sum(x['amount'] for x in rows))}",keyboard())
@@ -208,7 +215,7 @@ def install(app, linked, private, send, money, keyboard):
                 await record_selection(update,context,p,rows); return
             if r.action in ('balance','category_balance','categories','history'):
                 await send(update,await asyncio.to_thread(local_read,update.effective_user.id,identity,r.action,r.category_id),keyboard()); return
-            if r.action=='greeting': await send(update,'Hello! Try a fictional expense, investment, income or balance request.'); return
+            if r.action=='greeting': await send(update,'Hello! Try an expense, investment, income or balance request.'); return
             if r.action not in ('expense','investment','income','create','increase','reduce','transfer'): await send(update,'Please restate one financial request at a time.'); return
             if r.action=='create':
                 allocation=None
@@ -236,7 +243,7 @@ def install(app, linked, private, send, money, keyboard):
         except Exception: await send(update,'AI unavailable. No financial change made. Regular commands still work.')
     def commit(tid,p):
         with linked(tid,p['identity']):
-            if not allowed(p['identity']): raise ValueError('AI test disabled.')
+            if not allowed(p['identity']): raise ValueError('Local assistant disabled.')
             return 'Saved successfully.\n'+budget_actions.apply(p,True)
     async def callback(update,context):
         q=update.callback_query
